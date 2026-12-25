@@ -2,6 +2,9 @@
 
 Multi-tenant signed-deal onboarding and provisioning system built for small HubSpot/RevOps, Airtable/Softr, and non-PHI Legal-Ops agencies.
 
+Walkthrough video: https://youtu.be/QWtp4zEpcDw  
+Live portfolio: https://valerian-automation-portfolio.vercel.app
+
 Most onboarding automations break halfway through. Step 1 creates a Slack channel, Step 2 builds the Airtable portal, and Step 3 hits a HubSpot `429` rate limit. A basic builder clicks retry and ends up with duplicate Slack channels and duplicate records. This control plane tracks every step in Postgres, parks only the failed step in a dead-letter queue (DLQ), and gives the ops lead a signed 1-click button in Slack to replay **only** Step 3.
 
 ## Architecture
