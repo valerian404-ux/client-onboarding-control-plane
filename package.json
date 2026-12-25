@@ -1,0 +1,14 @@
+{
+  "name": "client-onboarding-control-plane",
+  "version": "1.0.0",
+  "description": "Multi-tenant signed-deal client onboarding and provisioning control plane for HubSpot, Airtable, Slack, and Stripe with Postgres step ledger, DLQ partial-failure replay, and human-in-the-loop asset gating.",
+  "type": "module",
+  "main": "src/index.ts",
+  "scripts": {
+    "test": "node --test tests/control-plane.test.ts",
+    "demo": "node scripts/run-failure-injection-demo.ts"
+  },
+  "engines": {
+    "node": ">=22.0.0"
+  }
+}

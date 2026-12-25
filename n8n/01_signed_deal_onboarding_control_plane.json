@@ -1,0 +1,243 @@
+{
+  "name": "01 - Signed-Deal Client Onboarding Control Plane",
+  "active": false,
+  "nodes": [
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "onboarding-signed-deal",
+        "responseMode": "responseNode",
+        "options": {
+          "rawBody": true
+        }
+      },
+      "id": "node-webhook-stripe",
+      "name": "Stripe Invoice Paid Webhook",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [180, 320],
+      "webhookId": "onboarding-signed-deal"
+    },
+    {
+      "parameters": {
+        "jsCode": "const crypto = require('crypto');\nconst item = $input.first().json;\nconst headers = Object.fromEntries(Object.entries(item.headers || {}).map(([k, v]) => [k.toLowerCase(), v]));\nconst sigHeader = headers['stripe-signature'] || '';\nconst rawBody = typeof item.rawBody === 'string' ? item.rawBody : JSON.stringify(item.body || {});\nconst secret = $env.STRIPE_WEBHOOK_SECRET || '';\n\nif (!sigHeader || !secret) {\n  return [{ json: { ok: false, http_status: 401, reason: 'missing_signature_or_secret' } }];\n}\n\nconst parts = sigHeader.split(',').map((p) => p.trim());\nconst tsPart = parts.find((p) => p.startsWith('t='));\nconst v1Part = parts.find((p) => p.startsWith('v1='));\nif (!tsPart || !v1Part) {\n  return [{ json: { ok: false, http_status: 401, reason: 'malformed_signature_header' } }];\n}\n\nconst ts = Number(tsPart.slice(2));\nconst now = Math.floor(Date.now() / 1000);\nif (!Number.isInteger(ts) || Math.abs(now - ts) > 300) {\n  return [{ json: { ok: false, http_status: 401, reason: 'timestamp_outside_tolerance' } }];\n}\n\nconst expected = crypto.createHmac('sha256', secret).update(`${ts}.${rawBody}`).digest('hex');\nconst actual = v1Part.slice(3);\nconst match = expected.length === actual.length && crypto.timingSafeEqual(Buffer.from(expected, 'hex'), Buffer.from(actual, 'hex'));\nif (!match) {\n  return [{ json: { ok: false, http_status: 401, reason: 'signature_mismatch' } }];\n}\n\nconst payload = typeof item.body === 'object' ? item.body : JSON.parse(rawBody);\nconst required = ['tenant_id', 'stripe_event_id', 'deal_id', 'contact_id', 'company_id', 'client_name', 'client_email', 'currency'];\nfor (const field of required) {\n  if (!payload[field]) {\n    return [{ json: { ok: false, http_status: 422, reason: `missing_${field}` } }];\n  }\n}\n\nconst mkKey = (step) => 'idem_' + crypto.createHash('sha256').update(`${payload.tenant_id}:${payload.deal_id}:${step}`).digest('hex').slice(0, 20);\nreturn [{ json: { ok: true, payload, idempotency_keys: {\n  slack_channel_create: mkKey('slack_channel_create'),\n  airtable_portal_upsert: mkKey('airtable_portal_upsert'),\n  hubspot_deal_stage_sync: mkKey('hubspot_deal_stage_sync'),\n  slack_asset_gate_open: mkKey('slack_asset_gate_open'),\n  hubspot_kickoff_activate: mkKey('hubspot_kickoff_activate')\n} } }];"
+      },
+      "id": "node-verify-hmac",
+      "name": "Verify Stripe HMAC & Build Keys",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [420, 320]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "boolean": [
+            {
+              "value1": "={{ $json.ok }}",
+              "value2": true
+            }
+          ]
+        }
+      },
+      "id": "node-if-valid",
+      "name": "Signature & Payload Valid?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [660, 320]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT * FROM tenant_config WHERE tenant_id = $1 AND active = TRUE LIMIT 1;",
+        "options": {
+          "queryReplacement": "={{ $json.payload.tenant_id }}"
+        }
+      },
+      "id": "node-pg-tenant",
+      "name": "Load Tenant Config (Postgres)",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [920, 220]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "INSERT INTO onboarding_runs (run_id, tenant_id, stripe_event_id, deal_id, client_name, client_email, amount_cents, currency, status) VALUES ('run_' || substr(md5($1 || ':' || $2), 1, 16), $1, $2, $3, $4, $5, $6, $7, 'in_progress') ON CONFLICT (tenant_id, deal_id) DO NOTHING RETURNING *;",
+        "options": {
+          "queryReplacement": "={{ $('Verify Stripe HMAC & Build Keys').item.json.payload.tenant_id }},={{ $('Verify Stripe HMAC & Build Keys').item.json.payload.stripe_event_id }},={{ $('Verify Stripe HMAC & Build Keys').item.json.payload.deal_id }},={{ $('Verify Stripe HMAC & Build Keys').item.json.payload.client_name }},={{ $('Verify Stripe HMAC & Build Keys').item.json.payload.client_email }},={{ $('Verify Stripe HMAC & Build Keys').item.json.payload.amount_cents || 0 }},={{ $('Verify Stripe HMAC & Build Keys').item.json.payload.currency }}"
+        }
+      },
+      "id": "node-pg-create-run",
+      "name": "Create Onboarding Run (Idempotent)",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [1160, 220]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://slack.com/api/conversations.create",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ name: 'client-' + $('Verify Stripe HMAC & Build Keys').item.json.payload.client_name.toLowerCase().replace(/[^a-z0-9]+/g, '-').slice(0, 32) + '-' + $('Verify Stripe HMAC & Build Keys').item.json.payload.deal_id.slice(-6), is_private: true }) }}",
+        "options": {
+          "retryOnFail": true,
+          "maxTries": 3,
+          "waitBetweenTries": 1000
+        }
+      },
+      "id": "node-step1-slack",
+      "name": "Step 1: Slack Channel Create",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [1420, 220]
+    },
+    {
+      "parameters": {
+        "method": "PATCH",
+        "url": "=https://api.airtable.com/v0/{{ $('Load Tenant Config (Postgres)').item.json.airtable_base_id }}/{{ encodeURIComponent($('Load Tenant Config (Postgres)').item.json.airtable_table_name) }}",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ performUpsert: { fieldsToMergeOn: ['deal_id'] }, records: [{ fields: { deal_id: $('Verify Stripe HMAC & Build Keys').item.json.payload.deal_id, tenant_id: $('Load Tenant Config (Postgres)').item.json.tenant_id, client_name: $('Verify Stripe HMAC & Build Keys').item.json.payload.client_name, client_email: $('Verify Stripe HMAC & Build Keys').item.json.payload.client_email } }] }) }}",
+        "options": {
+          "retryOnFail": true,
+          "maxTries": 3,
+          "waitBetweenTries": 1000
+        }
+      },
+      "id": "node-step2-airtable",
+      "name": "Step 2: Airtable Portal Upsert",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [1680, 220]
+    },
+    {
+      "parameters": {
+        "method": "PATCH",
+        "url": "=https://api.hubapi.com/crm/v3/objects/deals/{{ $('Verify Stripe HMAC & Build Keys').item.json.payload.deal_id }}",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "X-Idempotency-Key",
+              "value": "={{ $('Verify Stripe HMAC & Build Keys').item.json.idempotency_keys.hubspot_deal_stage_sync }}"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ properties: { pipeline: $('Load Tenant Config (Postgres)').item.json.hubspot_pipeline_id, dealstage: $('Load Tenant Config (Postgres)').item.json.hubspot_stage_ready } }) }}",
+        "options": {
+          "retryOnFail": true,
+          "maxTries": 3,
+          "waitBetweenTries": 1500
+        }
+      },
+      "id": "node-step3-hubspot",
+      "name": "Step 3: HubSpot Deal Stage Sync",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [1940, 220],
+      "onError": "continueErrorOutput"
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "INSERT INTO dlq_events (dlq_id, run_id, tenant_id, idempotency_key, step_name, http_status, error_reason, payload_json, status) VALUES ('dlq_' || substr(md5(random()::text), 1, 12), $1, $2, $3, 'hubspot_deal_stage_sync', 429, $4, $5::jsonb, 'open');",
+        "options": {
+          "queryReplacement": "={{ $('Create Onboarding Run (Idempotent)').item.json.run_id }},={{ $('Load Tenant Config (Postgres)').item.json.tenant_id }},={{ $('Verify Stripe HMAC & Build Keys').item.json.idempotency_keys.hubspot_deal_stage_sync }},={{ $json.error?.message || 'hubspot_sync_failed' }},={{ JSON.stringify($('Verify Stripe HMAC & Build Keys').item.json.payload) }}"
+        }
+      },
+      "id": "node-dlq-insert",
+      "name": "Persist Failed Step to DLQ",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [2220, 360]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify({ status: 'degraded_dlq', step_failed: 'hubspot_deal_stage_sync', replay_available: true }) }}",
+        "options": {
+          "responseCode": 202
+        }
+      },
+      "id": "node-resp-dlq",
+      "name": "Respond 202 (Queued in DLQ)",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [2480, 360]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify({ status: 'awaiting_assets', deal_id: $('Verify Stripe HMAC & Build Keys').item.json.payload.deal_id }) }}",
+        "options": {
+          "responseCode": 200
+        }
+      },
+      "id": "node-resp-ok",
+      "name": "Respond 200 (Awaiting Assets)",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [2220, 140]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify({ status: 'rejected', reason: $json.reason }) }}",
+        "options": {
+          "responseCode": "={{ $json.http_status || 422 }}"
+        }
+      },
+      "id": "node-resp-reject",
+      "name": "Respond 401/422 (Rejected)",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [920, 440]
+    }
+  ],
+  "connections": {
+    "Stripe Invoice Paid Webhook": {
+      "main": [[{ "node": "Verify Stripe HMAC & Build Keys", "type": "main", "index": 0 }]]
+    },
+    "Verify Stripe HMAC & Build Keys": {
+      "main": [[{ "node": "Signature & Payload Valid?", "type": "main", "index": 0 }]]
+    },
+    "Signature & Payload Valid?": {
+      "main": [
+        [{ "node": "Load Tenant Config (Postgres)", "type": "main", "index": 0 }],
+        [{ "node": "Respond 401/422 (Rejected)", "type": "main", "index": 0 }]
+      ]
+    },
+    "Load Tenant Config (Postgres)": {
+      "main": [[{ "node": "Create Onboarding Run (Idempotent)", "type": "main", "index": 0 }]]
+    },
+    "Create Onboarding Run (Idempotent)": {
+      "main": [[{ "node": "Step 1: Slack Channel Create", "type": "main", "index": 0 }]]
+    },
+    "Step 1: Slack Channel Create": {
+      "main": [[{ "node": "Step 2: Airtable Portal Upsert", "type": "main", "index": 0 }]]
+    },
+    "Step 2: Airtable Portal Upsert": {
+      "main": [[{ "node": "Step 3: HubSpot Deal Stage Sync", "type": "main", "index": 0 }]]
+    },
+    "Step 3: HubSpot Deal Stage Sync": {
+      "main": [
+        [{ "node": "Respond 200 (Awaiting Assets)", "type": "main", "index": 0 }],
+        [{ "node": "Persist Failed Step to DLQ", "type": "main", "index": 0 }]
+      ]
+    },
+    "Persist Failed Step to DLQ": {
+      "main": [[{ "node": "Respond 202 (Queued in DLQ)", "type": "main", "index": 0 }]]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1",
+    "saveDataErrorExecution": "all",
+    "saveDataSuccessExecution": "all"
+  },
+  "meta": {
+    "templateCredsSetupCompleted": false
+  }
+}

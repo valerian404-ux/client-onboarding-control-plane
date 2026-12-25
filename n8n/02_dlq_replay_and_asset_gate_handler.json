@@ -1,0 +1,112 @@
+{
+  "name": "02 - DLQ Partial Replay & HITL Asset Gate",
+  "active": false,
+  "nodes": [
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "onboarding-hitl-action",
+        "responseMode": "responseNode",
+        "options": {}
+      },
+      "id": "node-hitl-webhook",
+      "name": "Slack HITL Action Webhook",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [180, 280],
+      "webhookId": "onboarding-hitl-action"
+    },
+    {
+      "parameters": {
+        "jsCode": "const crypto = require('crypto');\nconst body = $input.first().json.body || {};\nconst token = String(body.action_token || '');\nconst parts = token.split('.');\nif (parts.length !== 5) {\n  return [{ json: { ok: false, http_status: 401, reason: 'invalid_action_token' } }];\n}\nconst [tenant_id, run_id, purpose, nonce, mac] = parts;\nconst expected = crypto.createHmac('sha256', $env.HITL_ACTION_SIGNING_SECRET || '').update(`${tenant_id}.${run_id}.${purpose}.${nonce}`).digest('hex').slice(0, 24);\nconst ok = expected.length === mac.length && crypto.timingSafeEqual(Buffer.from(expected, 'hex'), Buffer.from(mac, 'hex'));\nif (!ok) {\n  return [{ json: { ok: false, http_status: 401, reason: 'signature_mismatch' } }];\n}\nconst token_hash = crypto.createHash('sha256').update(token).digest('hex');\nreturn [{ json: { ok: true, tenant_id, run_id, purpose, token_hash, actor_id: body.actor_id || 'ops_lead', dlq_id: body.dlq_id || null } }];"
+      },
+      "id": "node-verify-token",
+      "name": "Verify Signed HITL Token",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [440, 280]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "string": [
+            {
+              "value1": "={{ $json.purpose }}",
+              "value2": "dlq_replay"
+            }
+          ]
+        }
+      },
+      "id": "node-route-purpose",
+      "name": "DLQ Replay or Asset Gate?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [700, 280]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "UPDATE dlq_events SET status = 'replayed', replay_count = replay_count + 1 WHERE tenant_id = $1 AND dlq_id = $2 AND status = 'open' RETURNING step_name, idempotency_key, payload_json;",
+        "options": {
+          "queryReplacement": "={{ $json.tenant_id }},={{ $json.dlq_id }}"
+        }
+      },
+      "id": "node-mark-replayed",
+      "name": "Claim Open DLQ Event",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [980, 180]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "UPDATE hitl_approvals SET status = 'approved', approver_id = $3, decided_at = NOW() WHERE tenant_id = $1 AND action_token_hash = $2 AND status = 'pending' RETURNING run_id;",
+        "options": {
+          "queryReplacement": "={{ $json.tenant_id }},={{ $json.token_hash }},={{ $json.actor_id }}"
+        }
+      },
+      "id": "node-approve-assets",
+      "name": "Approve Asset Gate (Postgres)",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [980, 380]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify({ status: 'action_accepted', purpose: $('Verify Signed HITL Token').item.json.purpose, actor_id: $('Verify Signed HITL Token').item.json.actor_id }) }}",
+        "options": {
+          "responseCode": 200
+        }
+      },
+      "id": "node-hitl-resp",
+      "name": "Respond 200 (Action Recorded)",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [1260, 280]
+    }
+  ],
+  "connections": {
+    "Slack HITL Action Webhook": {
+      "main": [[{ "node": "Verify Signed HITL Token", "type": "main", "index": 0 }]]
+    },
+    "Verify Signed HITL Token": {
+      "main": [[{ "node": "DLQ Replay or Asset Gate?", "type": "main", "index": 0 }]]
+    },
+    "DLQ Replay or Asset Gate?": {
+      "main": [
+        [{ "node": "Claim Open DLQ Event", "type": "main", "index": 0 }],
+        [{ "node": "Approve Asset Gate (Postgres)", "type": "main", "index": 0 }]
+      ]
+    },
+    "Claim Open DLQ Event": {
+      "main": [[{ "node": "Respond 200 (Action Recorded)", "type": "main", "index": 0 }]]
+    },
+    "Approve Asset Gate (Postgres)": {
+      "main": [[{ "node": "Respond 200 (Action Recorded)", "type": "main", "index": 0 }]]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1"
+  }
+}

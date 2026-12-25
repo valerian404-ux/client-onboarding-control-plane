@@ -1,0 +1,53 @@
+{
+  "name": "03 - Control Plane Global Error Handler",
+  "active": false,
+  "nodes": [
+    {
+      "parameters": {},
+      "id": "node-error-trigger",
+      "name": "Error Trigger",
+      "type": "n8n-nodes-base.errorTrigger",
+      "typeVersion": 1,
+      "position": [180, 240]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "INSERT INTO workflow_audit_log (tenant_id, execution_id, event_type, actor_id, detail_json) VALUES ('system', $1, 'unhandled_workflow_error', 'n8n_error_trigger', $2::jsonb);",
+        "options": {
+          "queryReplacement": "={{ String($json.execution?.id || 'unknown') }},={{ JSON.stringify({ workflow: $json.workflow?.name, node: $json.execution?.lastNodeExecuted, message: $json.execution?.error?.message, execution_url: $json.execution?.url }) }}"
+        }
+      },
+      "id": "node-audit-error",
+      "name": "Append Error to Audit Log",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [440, 240]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://slack.com/api/chat.postMessage",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ channel: $env.SLACK_OPS_ALERT_CHANNEL || 'C0GLOBALALERTS', text: 'Unhandled n8n error in ' + ($json.workflow?.name || 'workflow') + ' at node ' + ($json.execution?.lastNodeExecuted || 'unknown') + ': ' + ($json.execution?.error?.message || 'no message') }) }}"
+      },
+      "id": "node-slack-error",
+      "name": "Alert Ops Channel in Slack",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [700, 240]
+    }
+  ],
+  "connections": {
+    "Error Trigger": {
+      "main": [[{ "node": "Append Error to Audit Log", "type": "main", "index": 0 }]]
+    },
+    "Append Error to Audit Log": {
+      "main": [[{ "node": "Alert Ops Channel in Slack", "type": "main", "index": 0 }]]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1"
+  }
+}
